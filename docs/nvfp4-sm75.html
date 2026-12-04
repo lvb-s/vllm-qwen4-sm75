@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>NVFP4 на Turing (sm75): как работает GEMV-ядро</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0f1218; --panel: #171b24; --line: #2a3140; --text: #dfe4ee; --mute: #8b95a8;
+    --sign: #ef6b73; --exp: #5aa9ff; --man: #7ad07a; --pad: #3a4152; --acc: #f2b84b;
+    --c0: #5aa9ff; --c1: #7ad07a; --c2: #f2b84b; --c3: #c78bff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 32px 24px 80px; }
+  h1 { font-size: 28px; margin: 0 0 6px; }
+  h2 { font-size: 21px; margin: 44px 0 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 22px 0 8px; color: var(--acc); }
+  p, li { color: var(--text); }
+  .mute { color: var(--mute); }
+  code, .mono { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: 13px; }
+  code { background: #222838; padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+        padding: 12px 14px; overflow-x: auto; font-size: 13px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+           padding: 16px 18px; margin: 14px 0; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+  th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: center; }
+  th { background: #1e2431; color: var(--mute); font-weight: 600; }
+  nav a { color: var(--exp); text-decoration: none; margin-right: 14px; font-size: 14px; }
+  .bits { display: inline-flex; gap: 2px; vertical-align: middle; }
+  .bit { width: 22px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+         border-radius: 3px; font: 13px Menlo, monospace; color: #0f1218; font-weight: 700; }
+  .bit.s { background: var(--sign); } .bit.e { background: var(--exp); }
+  .bit.m { background: var(--man); } .bit.z { background: var(--pad); color: #8b95a8; }
+  .bitrow { display: flex; align-items: center; gap: 12px; margin: 8px 0; flex-wrap: wrap; }
+  .bitrow .lbl { width: 190px; color: var(--mute); font-size: 13px; }
+  .ctrl { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  select, input[type=range] { background: #222838; color: var(--text); border: 1px solid var(--line);
+         border-radius: 5px; padding: 3px 6px; }
+  .codes { display: flex; gap: 4px; flex-wrap: wrap; }
+  .codes button { background: #222838; color: var(--text); border: 1px solid var(--line);
+         border-radius: 5px; padding: 4px 7px; cursor: pointer; font: 12px Menlo, monospace; }
+  .codes button.on { background: var(--acc); color: #0f1218; border-color: var(--acc); }
+  .legend span { display: inline-block; margin-right: 14px; font-size: 13px; color: var(--mute); }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 5px;
+              vertical-align: -1px; }
+  svg text { font-family: -apple-system, Roboto, sans-serif; }
+  .tip { min-height: 22px; font-size: 13px; color: var(--acc); }
+  .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .kpi div { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .kpi b { display: block; font-size: 22px; color: var(--acc); }
+  .kpi span { font-size: 12px; color: var(--mute); }
+  @media (max-width: 860px) { .kpi { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<main>
+<h1>NVFP4 на Turing: weight-only GEMV на fp16 тензорных ядрах</h1>
+<p class="mute">Ядро <code>patches/nvfp4_gemv_sm75.cu</code> + перепаковка <code>patches/nvfp4_gemv.py</code>,
+включается <code>VLLM_SM75_NVFP4_GEMV=1</code>. Карты: RTX 2080 Ti 22 GB, Tesla T10 (sm_75).</p>
+<nav>
+  <a href="#why">Зачем</a><a href="#fmt">Формат</a><a href="#e2m1">E2M1→fp16</a><a href="#e4m3">E4M3→fp16</a>
+  <a href="#budget">Масштабы</a><a href="#tile">Плитка</a><a href="#word">Слово</a><a href="#mma">MMA</a>
+  <a href="#loop">Конвейер</a><a href="#dispatch">Диспетчер</a><a href="#res">Итог</a>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="why">1. Зачем это на железе без FP4</h2>
+<p>У Turing тензорные ядра умеют fp16 (и int8/int4), но <b>не</b> FP4 и FP8 — они появились в Blackwell/Hopper.
+Поэтому настоящее W4A4 (FP4×FP4) здесь невозможно. Мы делаем <b>W4A16</b>: веса хранятся в NVFP4, распаковываются
+в регистрах в fp16, а умножение — обычной fp16 инструкцией <code>mma.sync</code>.</p>
+<p>Работает это потому, что decode (1–64 токена за шаг) упирается в <b>чтение весов из DRAM</b>, а не в FLOPs:
+каждый шаг заново читает все плотные проекции и активных экспертов. Сократили байты — ускорили шаг.
+Распаковка стоит десяток целочисленных инструкций и прячется за ожиданием памяти.</p>
+
+<div class="panel">
+<svg viewBox="0 0 1000 150" width="100%">
+  <text x="0" y="22" fill="#8b95a8" font-size="13">Байт на 16 весов одной строки</text>
+  <rect x="160" y="40" width="640" height="30" fill="#3a4152"/>
+  <text x="810" y="61" fill="#dfe4ee" font-size="14">fp16: 32 байта (16 бит/вес)</text>
+  <rect x="160" y="90" width="160" height="30" fill="#5aa9ff"/>
+  <rect x="320" y="90" width="20" height="30" fill="#f2b84b"/>
+  <text x="350" y="111" fill="#dfe4ee" font-size="14">NVFP4: 8 байт кодов + 1 байт масштаба = 9 байт (4.5 бит/вес) → ×3.56 меньше</text>
+  <text x="10" y="61" fill="#dfe4ee" font-size="14">fp16</text>
+  <text x="10" y="111" fill="#dfe4ee" font-size="14">NVFP4</text>
+</svg>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="fmt">2. Формат NVFP4: три уровня масштаба</h2>
+<div class="panel">
+<svg viewBox="0 0 1000 230" width="100%">
+  <text x="0" y="18" fill="#8b95a8" font-size="13">Одна строка весовой матрицы W[n, :], K значений</text>
+  <g id="fmtBlocks"></g>
+  <text x="0" y="200" fill="#dfe4ee" font-size="14">вес = </text>
+  <text x="48" y="200" fill="#5aa9ff" font-size="14">E2M1 код (4 бита)</text>
+  <text x="185" y="200" fill="#dfe4ee" font-size="14">×</text>
+  <text x="203" y="200" fill="#f2b84b" font-size="14">масштаб блока E4M3 (1 байт на 16 весов)</text>
+  <text x="485" y="200" fill="#dfe4ee" font-size="14">×</text>
+  <text x="503" y="200" fill="#c78bff" font-size="14">глобальный FP32 (1 на тензор)</text>
+</svg>
+</div>
+<div class="grid2">
+<div class="panel">
+<h3>E2M1 — 4 бита</h3>
+<div class="bitrow"><div class="bits"><span class="bit s">S</span><span class="bit e">E</span><span class="bit e">E</span><span class="bit m">M</span></div>
+<span class="mute">смещение экспоненты 1, есть денормал</span></div>
+<table><tr><th>код</th><td>000</td><td>001</td><td>010</td><td>011</td><td>100</td><td>101</td><td>110</td><td>111</td></tr>
+<tr><th>|w|</th><td>0</td><td>0.5</td><td>1</td><td>1.5</td><td>2</td><td>3</td><td>4</td><td>6</td></tr></table>
+</div>
+<div class="panel">
+<h3>E4M3 — 8 бит (масштаб блока)</h3>
+<div class="bitrow"><div class="bits"><span class="bit s">S</span><span class="bit e">E</span><span class="bit e">E</span><span class="bit e">E</span><span class="bit e">E</span><span class="bit m">M</span><span class="bit m">M</span><span class="bit m">M</span></div>
+<span class="mute">смещение 7, max 448; знак у масштаба всегда 0</span></div>
+<p class="mute" style="font-size:13px">Блок 16 (а не 128, как у GPTQ/AWQ) + плавающая точка в самом весе → лучше качество
+при той же разрядности. Глобальный FP32 подгоняет диапазон тензора под 6 × 448.</p>
+</div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="e2m1">3. E2M1 → fp16 одним сдвигом</h2>
+<p>fp16 = <span style="color:var(--sign)">знак</span> [15] · <span style="color:var(--exp)">экспонента</span> [14:10], смещение 15 ·
+<span style="color:var(--man)">мантисса</span> [9:0]. Если положить 3 бита кода (EEM) в биты 11..9, экспонента E2M1 станет
+младшими битами экспоненты fp16, бит мантиссы — старшим битом мантиссы. Получается точное fp16 = <b>значение × 2<sup>−14</sup></b>
+(разница смещений 15 − 1). Денормал <code>001</code> = 0.5 тоже выходит правильно — без ветвлений.</p>
+<div class="panel">
+  <div class="ctrl"><span class="mute">Код (кликни):</span><div class="codes" id="e2codes"></div></div>
+  <div id="e2view"></div>
+</div>
+<pre><span class="mute">// deq&lt;P&gt;: P — номер нибла (0..3) в каждой 16-битной половине слова; обе половины сразу (half2)</span>
+uint32_t x = P == 3 ? (w &gt;&gt; 3) : (w &lt;&lt; (9 - 4 * P));   <span class="mute">// нибл → биты 12..9</span>
+return (x &amp; 0x0E000E00u)            <span class="mute">// EEM в биты 11..9 обеих половин</span>
+     | ((x &lt;&lt; 3) &amp; 0x80008000u);    <span class="mute">// бит знака 12 → 15</span></pre>
+
+<!-- ============================================================ -->
+<h2 id="e4m3">4. E4M3 → fp16 тем же приёмом</h2>
+<p>7 бит (EEEEMMM) сдвигаем на 7: экспонента E4M3 ложится в биты 13..10, мантисса — в 9..7.
+Получается fp16 = <b>s × 2<sup>−8</sup></b> (смещения 15 − 7). Затем одна <code>mul.rn.f16x2</code> на <code>0x7800</code> (= 2<sup>15</sup>)
+даёт <b>s × 2<sup>7</sup></b> — точно, максимум 448·128 = 57344 &lt; 65504.</p>
+<div class="panel">
+  <div class="ctrl"><span class="mute">Байт масштаба:</span>
+    <input type="range" id="e4range" min="0" max="126" value="56" style="width:320px">
+    <span class="mono" id="e4hex"></span></div>
+  <div id="e4view"></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="budget">5. Бюджет степеней двойки</h2>
+<p>Почему масштаб домножается на 2<sup>15</sup>, а не используется как есть:</p>
+<div class="panel">
+<svg viewBox="0 0 1000 250" width="100%">
+  <defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+    <path d="M0,0 L8,4 L0,8 z" fill="#8b95a8"/></marker></defs>
+  <!-- axis -->
+  <line x1="60" y1="200" x2="960" y2="200" stroke="#2a3140"/>
+  <g font-size="12" fill="#8b95a8" id="axis"></g>
+  <rect x="60" y="185" width="0" height="0"/>
+  <!-- fp16 ranges -->
+  <rect id="subn" y="205" height="10" fill="#3a4152"/>
+  <rect id="norm" y="205" height="10" fill="#2f5b8f"/>
+  <text id="subnT" y="232" fill="#8b95a8" font-size="12">денормалы fp16 (теряем точность)</text>
+  <text id="normT" y="232" fill="#5aa9ff" font-size="12">нормальный fp16</text>
+  <g id="budgetBars"></g>
+</svg>
+</div>
+<ul>
+  <li>Код × 2<sup>−14</sup> · масштаб × 2<sup>−8</sup> = × 2<sup>−22</sup> — у края fp16 (2<sup>−24</sup>): малые веса стали бы денормалами или нулём.</li>
+  <li>С поправкой: код × 2<sup>−14</sup> · масштаб × 2<sup>7</sup> = <b>w·s × 2<sup>−7</sup></b>, максимум 6·448/128 = 21 — комфортно в fp16.</li>
+  <li>Оставшийся 2<sup>7</sup> и глобальный масштаб применяются <b>один раз</b> к fp32-аккумулятору в эпилоге:
+      <code>gs = g * 128.f; out = acc * gs + bias</code>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="tile">6. Плитка 16×64 и кто что читает</h2>
+<p>Веса один раз при загрузке модели перепаковываются (<code>repack</code>) под регистры MMA. Единица — плитка
+<b>16 строк выхода × 64 значения K</b> = 1024 веса = 512 байт кодов + 64 байта масштабов. Её читает один варп:
+<b>каждый из 32 потоков — ровно один <code>int4</code> (16 байт)</b>, все вместе — 512 подряд идущих байт (идеальная коалесценция).</p>
+<p>Поток <code>lane = g·4 + c</code> (g = 0..7, c = 0..3) владеет строками <b>g</b> и <b>g+8</b> и 16 значениями K
+<b>c·16 … c·16+15</b>. Все 16 — в одном блоке масштаба, поэтому потоку на плитку нужен один <code>uint16</code> = два байта E4M3
+(для строки g и g+8).</p>
+<div class="panel">
+  <div class="legend"><span><i style="background:var(--c0)"></i>c = 0</span><span><i style="background:var(--c1)"></i>c = 1</span>
+    <span><i style="background:var(--c2)"></i>c = 2</span><span><i style="background:var(--c3)"></i>c = 3</span>
+    <span>яркость ~ g; наведи на клетку</span></div>
+  <svg id="tileSvg" viewBox="0 0 1000 330" width="100%"></svg>
+  <div class="tip" id="tileTip"></div>
+</div>
+
+<h3>Трюк с перестановкой K</h3>
+<p>Стандартный A-фрагмент <code>m16n8k8</code> хочет, чтобы поток c держал столбцы k = 2c, 2c+1 каждого шага.
+Мы <b>переименовываем K</b>: логический столбец <code>2c+h</code> шага j — это реальный
+<code>k = c·16 + 2j + h</code>. Скалярное произведение — сумма по k, ему всё равно, в каком порядке складывать,
+<b>если A (веса) и B (активации) переставлены одинаково</b>. Поэтому B-фрагмент поток c берёт из тех же реальных k:
+16 подряд идущих half активаций = два <code>int4</code>-чтения. Итог: веса и активации читаются широкими
+векторами, без shared memory и <code>ldmatrix</code>.</p>
+<div class="panel"><svg id="permSvg" viewBox="0 0 1000 200" width="100%"></svg></div>
+
+<!-- ============================================================ -->
+<h2 id="word">7. Что внутри 16 байт одного потока</h2>
+<p><code>int4</code> = 4 слова по 32 бита. Слово <b>i</b> покрывает шаги MMA j = 2i и 2i+1. В слове 8 ниблов:
+пара <code>p = (j &amp; 1)·2 + (строка g+8 ? 1 : 0)</code> лежит в нибле <b>p</b> (h = 0, младшая половина слова) и в нибле
+<b>4+p</b> (h = 1, старшая половина). Поэтому <code>deq&lt;p&gt;</code> одной операцией даёт <code>half2</code> = два соседних k
+(2j, 2j+1) одной строки — ровно регистр A-фрагмента.</p>
+<div class="panel">
+  <div class="ctrl"><span class="mute">lane g:</span><select id="wg"></select>
+    <span class="mute">c:</span><select id="wc"></select>
+    <span class="mute">слово i:</span><select id="wi"></select></div>
+  <svg id="wordSvg" viewBox="0 0 1000 250" width="100%"></svg>
+</div>
+<pre>const uint32_t a00 = hmul2(deq&lt;0&gt;(wd[i]), s0), a01 = hmul2(deq&lt;1&gt;(wd[i]), s1);  <span class="mute">// шаг 2i:   строка g, g+8</span>
+const uint32_t a10 = hmul2(deq&lt;2&gt;(wd[i]), s0), a11 = hmul2(deq&lt;3&gt;(wd[i]), s1);  <span class="mute">// шаг 2i+1: строка g, g+8</span>
+for (int t = 0; t &lt; MT; ++t) {
+  mma(acc[t], a00, a01, xw[(i &amp; 1) * 2]);      <span class="mute">// A = веса (16×8), B = 8 токенов × 8 k</span>
+  mma(acc[t], a10, a11, xw[(i &amp; 1) * 2 + 1]);
+}</pre>
+
+<!-- ============================================================ -->
+<h2 id="mma">8. Почему веса — это A, а токены — B</h2>
+<div class="grid2">
+<div class="panel">
+<h3>Классика: A = активации</h3>
+<svg viewBox="0 0 420 230" width="100%" id="mmaBad"></svg>
+<p class="mute" style="font-size:13px">M = 16 строк токенов. При 1 токене занята 1/16 тензорного ядра.</p>
+</div>
+<div class="panel">
+<h3>У нас: A = веса, B = токены</h3>
+<svg viewBox="0 0 420 230" width="100%" id="mmaGood"></svg>
+<p class="mute" style="font-size:13px">16 строк выхода всегда полные. Токены идут по N = 8: одна загрузка весов
+обслуживает 8 токенов на инструкцию, при MT тайлах — 8·MT токенов.</p>
+</div>
+</div>
+<p>При 1 токене это не важно (упор в память), но при проверке черновиков MTP и батче 8–16 потоков
+(16–64 строки) FMA-ядро упёрлось бы в вычисления, а MMA даёт эти токены почти бесплатно.
+Аккумулятор — fp32; поток держит <code>acc[t][0..3]</code> = строки g / g+8 × токены 2c, 2c+1.</p>
+
+<!-- ============================================================ -->
+<h2 id="loop">9. Конвейер без cp.async</h2>
+<p>На Ampere Marlin асинхронно копирует следующую плитку в shared memory (<code>cp.async</code>), пока считает текущую.
+На Turing этой инструкции нет — Marlin на sm75 работает в синхронном режиме и медленный. У нас:</p>
+<div class="panel"><svg id="pipeSvg" viewBox="0 0 1000 330" width="100%"></svg></div>
+<ul>
+  <li><b>UNROLL</b> (1/2/4): сначала выдаются все загрузки плиток в регистры, потом считаются — несколько запросов к DRAM в полёте одновременно.</li>
+  <li><code>__ldcs</code> для весов — streaming-загрузка (читается один раз, не вытесняет полезное из L2);
+      <code>__ldg</code> для активаций — они крошечные и нужны всем блокам, живут в L1/L2.</li>
+  <li><b>KW</b> варпов (2–16) в блоке делят K: варп w берёт плитки kc = w, w+KW·UNROLL, … Частичные суммы
+      складываются через shared memory (<code>(KW−1)·MT·512</code> байт), эпилог пишет только варп 0.</li>
+  <li>Сетка: <code>grid.x = N/16</code> (плитки строк выхода), <code>grid.y</code> = группы по 8·MT токенов.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="dispatch">10. Диспетчер по числу токенов M</h2>
+<div class="panel">
+<table>
+<tr><th>M (строк активаций)</th><th>путь</th><th>MT</th><th>примечание</th></tr>
+<tr><td>1–8</td><td>tensor-core GEMV</td><td>1</td><td rowspan="4">KW/UNROLL — из <code>DECODE_CONFIGS[(N, K)]</code>, подобраны <code>bench/nvfp4_gemv_microbench.py --sweep</code></td></tr>
+<tr><td>9–16</td><td>tensor-core GEMV</td><td>2</td></tr>
+<tr><td>17–32</td><td>tensor-core GEMV</td><td>4</td></tr>
+<tr><td>33–64</td><td>tensor-core GEMV</td><td>8</td></tr>
+<tr><td>&gt; 64 (prefill)</td><td><code>dequant</code> → fp16 → cuBLAS</td><td>—</td><td>упор в FLOPs; один раз распаковать выгоднее</td></tr>
+</table>
+<p class="mute" style="font-size:13px">Ветвление сделано внутри C++-оператора <code>sm75_nvfp4::linear</code>, чтобы
+torch.compile не ставил guard на число токенов и CUDA-графы decode не размножались.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="res">11. Итог</h2>
+<div class="kpi">
+  <div><b>576 Б</b><span>на плитку 16×64 вместо 2048 Б fp16</span></div>
+  <div><b>1.8–5.8×</b><span>быстрее Marlin при M ≤ 64 (микробенч)</span></div>
+  <div><b>1.71 → 0.62 мс</b><span>dense-проекции на шаг decode, 2080 Ti</span></div>
+  <div><b>−20…45%</b><span>dequant+cuBLAS vs Marlin при M = 65–512 (prefill)</span></div>
+</div>
+<p class="mute">Те же приёмы (данные в узком формате, распаковка в регистрах) используются для FP8-таблицы n-грамм
+в pinned RAM хоста — там выигрыш в объёме и пропускной способности PCIe, а не в вычислениях.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+const CC = ["#5aa9ff", "#7ad07a", "#f2b84b", "#c78bff"];
+
+function f16(bits) {
+  const s = bits >> 15 & 1, e = bits >> 10 & 31, m = bits & 1023;
+  let v = e === 0 ? m / 1024 * 2 ** -14 : e === 31 ? (m ? NaN : Infinity) : (1 + m / 1024) * 2 ** (e - 15);
+  return s ? -v : v;
+}
+function bitsHtml(v, n, cls) {
+  let h = '<span class="bits">';
+  for (let i = n - 1; i >= 0; i--) h += `<span class="bit ${cls(i)}">${v >> i & 1}</span>`;
+  return h + "</span>";
+}
+const fp16cls = i => i === 15 ? "s" : i >= 10 ? "e" : "m";
+const E2 = [0, 0.5, 1, 1.5, 2, 3, 4, 6];
+function fmt(x) { return Number.isInteger(x) ? String(x) : x.toPrecision(6).replace(/0+$/, "").replace(/\.$/, ""); }
+
+/* ---- format blocks ---- */
+(function () {
+  const g = $("fmtBlocks");
+  for (let b = 0; b < 4; b++) {
+    const x0 = 10 + b * 240;
+    for (let i = 0; i < 16; i++) el("rect", { x: x0 + i * 13, y: 40, width: 12, height: 40, fill: "#5aa9ff", opacity: 0.55 + 0.45 * ((i * 7 + b * 3) % 5) / 4 }, g);
+    el("rect", { x: x0, y: 92, width: 207, height: 24, fill: "#f2b84b", rx: 3 }, g);
+    el("text", { x: x0 + 103, y: 109, "text-anchor": "middle", "font-size": 12, fill: "#0f1218" }, g, `масштаб блока ${b} (E4M3)`);
+    el("text", { x: x0 + 103, y: 34, "text-anchor": "middle", "font-size": 12, fill: "#8b95a8" }, g, `16 кодов E2M1 = 8 байт`);
+  }
+  el("rect", { x: 10, y: 130, width: 950, height: 24, fill: "#c78bff", rx: 3 }, g);
+  el("text", { x: 485, y: 147, "text-anchor": "middle", "font-size": 12, fill: "#0f1218" }, g, "глобальный масштаб FP32 — один на весь тензор (weight_scale_2)");
+})();
+
+/* ---- E2M1 decoder ---- */
+let e2sel = 5;
+function renderE2() {
+  const c = e2sel, code3 = c & 7, sign = c >> 3 & 1;
+  const fbits = (code3 << 9) | (sign << 15);
+  const val = (sign ? -1 : 1) * E2[code3];
+  $("e2view").innerHTML =
+    `<div class="bitrow"><span class="lbl">E2M1 код ${c.toString(2).padStart(4, "0")}</span>` +
+    bitsHtml(c, 4, i => i === 3 ? "s" : i >= 1 ? "e" : "m") + `<span>= ${fmt(val)}</span></div>` +
+    `<div class="bitrow"><span class="lbl">fp16 после deq (биты)</span>` +
+    bitsHtml(fbits, 16, i => (i === 15 && sign) || (i >= 9 && i <= 11 && (fbits >> i & 1)) ? fp16cls(i) : (i === 15 || (i >= 9 && i <= 11)) ? fp16cls(i) : "z") +
+    `<span class="mono">0x${fbits.toString(16).padStart(4, "0")}</span></div>` +
+    `<div class="bitrow"><span class="lbl">как fp16</span><span class="mono">${f16(fbits).toExponential(4)}</span>` +
+    `<span>= ${fmt(val)} × 2<sup>−14</sup> ${f16(fbits) === val * 2 ** -14 ? "✓" : "✗"}</span>` +
+    `<span class="mute">${code3 === 1 ? "(денормал fp16 — тоже точно)" : ""}</span></div>`;
+  document.querySelectorAll("#e2codes button").forEach((b, i) => b.classList.toggle("on", i === c));
+}
+for (let c = 0; c < 16; c++) {
+  const b = document.createElement("button");
+  b.textContent = c.toString(2).padStart(4, "0");
+  b.onclick = () => { e2sel = c; renderE2(); };
+  $("e2codes").appendChild(b);
+}
+renderE2();
+
+/* ---- E4M3 decoder ---- */
+function e4val(b) { const e = b >> 3 & 15, m = b & 7; return e === 0 ? m / 8 * 2 ** -6 : (1 + m / 8) * 2 ** (e - 7); }
+function renderE4() {
+  const b = +$("e4range").value, raw = (b & 0x7f) << 7, s = e4val(b);
+  const mul = f16(raw) * 2 ** 15;
+  $("e4hex").textContent = `0x${b.toString(16).padStart(2, "0")} = ${fmt(s)}`;
+  $("e4view").innerHTML =
+    `<div class="bitrow"><span class="lbl">E4M3</span>` + bitsHtml(b, 8, i => i === 7 ? "s" : i >= 3 ? "e" : "m") + `<span>= ${fmt(s)}</span></div>` +
+    `<div class="bitrow"><span class="lbl">(b &amp; 0x7F) &lt;&lt; 7 как fp16</span>` +
+    bitsHtml(raw, 16, i => i >= 7 && i <= 13 ? fp16cls(i) : "z") + `<span class="mono">${f16(raw).toExponential(4)} = ${fmt(s)} × 2<sup>−8</sup></span></div>` +
+    `<div class="bitrow"><span class="lbl">× 0x7800 (2<sup>15</sup>), mul.f16x2</span><span class="mono">${fmt(mul)}</span>` +
+    `<span>= ${fmt(s)} × 128 ${mul === s * 128 ? "✓" : "✗"}</span></div>`;
+}
+$("e4range").oninput = renderE4; renderE4();
+
+/* ---- power budget ---- */
+(function () {
+  const lo = -30, hi = 18, X = e => 60 + (e - lo) / (hi - lo) * 900;
+  const ax = $("axis");
+  for (let e = lo; e <= hi; e += 4) {
+    el("line", { x1: X(e), y1: 196, x2: X(e), y2: 204, stroke: "#8b95a8" }, ax);
+    el("text", { x: X(e), y: 192, "text-anchor": "middle" }, ax, `2^${e}`);
+  }
+  $("subn").setAttribute("x", X(-24)); $("subn").setAttribute("width", X(-14) - X(-24));
+  $("norm").setAttribute("x", X(-14)); $("norm").setAttribute("width", X(15.99) - X(-14));
+  $("subnT").setAttribute("x", X(-24)); $("normT").setAttribute("x", X(-14) + 10);
+  const g = $("budgetBars");
+  // |w·s|: w in [0.5, 6], s in [2^-6 (min normal E4M3), 448]
+  const wl = Math.log2(0.5) - 6, wh = Math.log2(6 * 448);
+  const bars = [
+    { y: 30, a: wl - 22, b: wh - 22, c: "#ef6b73", t: "код·2⁻¹⁴ × масштаб·2⁻⁸ = w·s·2⁻²² → денормалы/ноль" },
+    { y: 80, a: wl - 7, b: wh - 7, c: "#7ad07a", t: "код·2⁻¹⁴ × масштаб·2⁷ = w·s·2⁻⁷ → нормальный fp16" },
+    { y: 130, a: wl, b: wh, c: "#c78bff", t: "эпилог в fp32: acc × g·128 → w·s·g" },
+  ];
+  for (const r of bars) {
+    el("rect", { x: X(r.a), y: r.y, width: X(r.b) - X(r.a), height: 16, fill: r.c, rx: 3, opacity: .85 }, g);
+    el("text", { x: Math.min(X(r.b) + 8, 640), y: r.y + 30, fill: r.c, "font-size": 12 }, g, r.t);
+  }
+})();
+
+/* ---- tile map ---- */
+(function () {
+  const svg = $("tileSvg"), cw = 14, ch = 16, x0 = 70, y0 = 30;
+  el("text", { x: x0, y: 18, fill: "#8b95a8", "font-size": 12 }, svg, "k внутри плитки: 0 … 63 (4 блока масштаба по 16)");
+  for (let c = 0; c < 4; c++) el("text", { x: x0 + c * 16 * cw + 8 * cw, y: y0 + 16 * ch + 22, "text-anchor": "middle", fill: CC[c], "font-size": 12 }, svg, `c = ${c} · блок масштаба ${c}`);
+  for (let r = 0; r < 16; r++) {
+    el("text", { x: x0 - 8, y: y0 + r * ch + 12, "text-anchor": "end", fill: "#8b95a8", "font-size": 11 }, svg, `row ${r}`);
+    const g = r % 8;
+    for (let k = 0; k < 64; k++) {
+      const c = k >> 4, lane = g * 4 + c;
+      const rect = el("rect", { x: x0 + k * cw, y: y0 + r * ch, width: cw - 1, height: ch - 1, fill: CC[c], opacity: 0.35 + 0.65 * (g / 7), "data-lane": lane }, svg);
+      rect.addEventListener("mouseenter", () => {
+        svg.querySelectorAll("rect").forEach(q => q.setAttribute("stroke", q.dataset.lane == lane ? "#fff" : "none"));
+        const kk = k & 15, j = kk >> 1, h = kk & 1;
+        $("tileTip").textContent = `строка ${r}, k ${k} → lane ${lane} (g=${g}, c=${c}); шаг MMA j=${j}, h=${h}; слово ${j >> 1}, нибл ${h * 4 + (j & 1) * 2 + (r >= 8 ? 1 : 0)}; масштаб: ${r >= 8 ? "старший" : "младший"} байт uint16 потока`;
+      });
+    }
+  }
+  el("line", { x1: x0 - 2, y1: y0 + 8 * ch - .5, x2: x0 + 64 * cw, y2: y0 + 8 * ch - .5, stroke: "#dfe4ee", "stroke-dasharray": "4 3" }, svg);
+  el("text", { x: x0 + 64 * cw + 8, y: y0 + 4 * ch, fill: "#8b95a8", "font-size": 12 }, svg, "строки g");
+  el("text", { x: x0 + 64 * cw + 8, y: y0 + 12 * ch, fill: "#8b95a8", "font-size": 12 }, svg, "строки g+8");
+  el("text", { x: x0 + 64 * cw + 8, y: y0 + 4 * ch + 16, fill: "#8b95a8", "font-size": 11 }, svg, "(a0 фрагмента)");
+  el("text", { x: x0 + 64 * cw + 8, y: y0 + 12 * ch + 16, fill: "#8b95a8", "font-size": 11 }, svg, "(a1 фрагмента)");
+})();
+
+/* ---- K permutation ---- */
+(function () {
+  const svg = $("permSvg"), w = 26;
+  el("text", { x: 0, y: 16, fill: "#8b95a8", "font-size": 12 }, svg, "Логические столбцы MMA-шага j (8 штук: поток c держит 2c, 2c+1) → реальные k в плитке");
+  for (let j = 0; j < 2; j++) {
+    const y = 40 + j * 80;
+    el("text", { x: 0, y: y + 18, fill: "#dfe4ee", "font-size": 13 }, svg, `шаг j=${j}`);
+    for (let l = 0; l < 8; l++) {
+      const c = l >> 1, h = l & 1, k = c * 16 + 2 * j + h;
+      const lx = 80 + l * (w + 2);
+      el("rect", { x: lx, y, width: w, height: 26, fill: CC[c], rx: 3 }, svg);
+      el("text", { x: lx + w / 2, y: y + 17, "text-anchor": "middle", "font-size": 11, fill: "#0f1218" }, svg, String(l));
+      const kx = 360 + k * 9.6;
+      el("rect", { x: kx, y: y + 44, width: 8.6, height: 18, fill: CC[c] }, svg);
+      el("line", { x1: lx + w / 2, y1: y + 26, x2: kx + 4.3, y2: y + 44, stroke: CC[c], "stroke-width": 1, opacity: .7 }, svg);
+    }
+    for (let k = 0; k < 64; k++) if (!svg.querySelector(`[data-k="${j}-${k}"]`)) el("rect", { x: 360 + k * 9.6, y: y + 44, width: 8.6, height: 18, fill: "none", stroke: "#2a3140", "data-k": `${j}-${k}` }, svg);
+    el("text", { x: 990, y: y + 58, "text-anchor": "end", fill: "#8b95a8", "font-size": 11 }, svg, "k = c·16 + 2j + h");
+  }
+})();
+
+/* ---- word layout ---- */
+(function () {
+  for (const [id, n] of [["wg", 8], ["wc", 4], ["wi", 4]]) for (let v = 0; v < n; v++) { const o = document.createElement("option"); o.value = o.textContent = v; $(id).appendChild(o); }
+  $("wc").value = 1; $("wi").value = 1;
+  function render() {
+    const g = +$("wg").value, c = +$("wc").value, i = +$("wi").value, svg = $("wordSvg");
+    svg.innerHTML = "";
+    el("text", { x: 0, y: 16, fill: "#8b95a8", "font-size": 12 }, svg, `lane ${g * 4 + c}, слово ${i} (биты 31 … 0)`);
+    const nw = 115, x0 = 20;
+    for (let n = 7; n >= 0; n--) {
+      const x = x0 + (7 - n) * nw, h = n >> 2, p = n & 3, j = 2 * i + (p >> 1), hi = p & 1;
+      const row = hi ? g + 8 : g, k = c * 16 + 2 * j + h;
+      el("rect", { x, y: 30, width: nw - 4, height: 50, rx: 4, fill: hi ? "#2f5b8f" : "#3b6e3b", stroke: h ? "#f2b84b" : "none" }, svg);
+      el("text", { x: x + nw / 2 - 2, y: 50, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 12 }, svg, `нибл ${n} · биты ${n * 4 + 3}..${n * 4}`);
+      el("text", { x: x + nw / 2 - 2, y: 70, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 12 }, svg, `row ${row}, k ${k}`);
+      el("text", { x: x + nw / 2 - 2, y: 100, "text-anchor": "middle", fill: "#8b95a8", "font-size": 11 }, svg, `p=${p}, h=${h}, j=${j}`);
+    }
+    el("text", { x: x0 + 2 * nw - 2, y: 124, "text-anchor": "middle", fill: "#f2b84b", "font-size": 12 }, svg, "старшая половина: h = 1 (k нечётный)");
+    el("text", { x: x0 + 6 * nw - 2, y: 124, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 12 }, svg, "младшая половина: h = 0 (k чётный)");
+    const outs = [["a00", 0, "s0"], ["a01", 1, "s1"], ["a10", 2, "s0"], ["a11", 3, "s1"]];
+    outs.forEach(([nm, p, s], q) => {
+      const x = 40 + q * 240, j = 2 * i + (p >> 1), row = p & 1 ? g + 8 : g, k = c * 16 + 2 * j;
+      el("rect", { x, y: 160, width: 210, height: 64, rx: 5, fill: "#1e2431", stroke: p & 1 ? "#5aa9ff" : "#7ad07a" }, svg);
+      el("text", { x: x + 105, y: 182, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 13 }, svg, `${nm} = hmul2(deq<${p}>, ${s})`);
+      el("text", { x: x + 105, y: 202, "text-anchor": "middle", fill: "#8b95a8", "font-size": 12 }, svg, `half2: row ${row}, k ${k}, ${k + 1}`);
+      el("text", { x: x + 105, y: 218, "text-anchor": "middle", fill: "#8b95a8", "font-size": 11 }, svg, `нибл ${p} + нибл ${p + 4} · шаг j=${j}`);
+      for (const n of [p, p + 4]) {
+        const nx = x0 + (7 - n) * nw + nw / 2 - 2;
+        el("line", { x1: nx, y1: 82, x2: x + 105, y2: 160, stroke: p & 1 ? "#5aa9ff" : "#7ad07a", opacity: .35 }, svg);
+      }
+    });
+  }
+  ["wg", "wc", "wi"].forEach(id => $(id).onchange = render);
+  render();
+})();
+
+/* ---- mma A/B diagrams ---- */
+function mmaDiag(svg, aRowsFilled, aLabel, bLabel, bColsFilled, note) {
+  el("text", { x: 10, y: 18, fill: "#8b95a8", "font-size": 12 }, svg, "A 16×8 · B 8×8 → C 16×8 (fp32)");
+  for (let r = 0; r < 16; r++) for (let k = 0; k < 8; k++)
+    el("rect", { x: 10 + k * 12, y: 30 + r * 12, width: 11, height: 11, fill: r < aRowsFilled ? "#5aa9ff" : "#2a3140" }, svg);
+  el("text", { x: 58, y: 230, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 12 }, svg, aLabel);
+  for (let k = 0; k < 8; k++) for (let n = 0; n < 8; n++)
+    el("rect", { x: 140 + n * 12, y: 30 + k * 12, width: 11, height: 11, fill: n < bColsFilled ? "#7ad07a" : "#2a3140" }, svg);
+  el("text", { x: 188, y: 140, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 12 }, svg, bLabel);
+  for (let r = 0; r < 16; r++) for (let n = 0; n < 8; n++)
+    el("rect", { x: 270 + n * 12, y: 30 + r * 12, width: 11, height: 11, fill: (r < aRowsFilled && n < bColsFilled) ? "#f2b84b" : "#2a3140" }, svg);
+  el("text", { x: 318, y: 230, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 12 }, svg, note);
+}
+mmaDiag($("mmaBad"), 1, "A = 1 токен из 16", "B = веса", 8, "полезно 8 из 128");
+mmaDiag($("mmaGood"), 16, "A = 16 строк весов", "B = 1 токен из 8", 1, "полезно 16 из 128");
+
+/* ---- pipeline ---- */
+(function () {
+  const svg = $("pipeSvg");
+  el("text", { x: 0, y: 16, fill: "#8b95a8", "font-size": 12 }, svg, "Один блок = плитка из 16 строк выхода; KW варпов делят K (пример KW=4, UNROLL=2, KC=16 плиток по K)");
+  const KW = 4, U = 2, KC = 16, cw = 52, x0 = 120;
+  for (let kc = 0; kc < KC; kc++) {
+    const w = kc % KW, it = Math.floor(kc / (KW * U)), u = Math.floor(kc / KW) % U;
+    el("rect", { x: x0 + kc * cw, y: 32, width: cw - 3, height: 28, rx: 3, fill: CC[w], opacity: u ? .6 : 1 }, svg);
+    el("text", { x: x0 + kc * cw + cw / 2 - 1, y: 51, "text-anchor": "middle", "font-size": 11, fill: "#0f1218" }, svg, `kc ${kc}`);
+  }
+  el("text", { x: 0, y: 51, fill: "#dfe4ee", "font-size": 12 }, svg, "K → плитки");
+  for (let w = 0; w < KW; w++) {
+    const y = 90 + w * 46;
+    el("text", { x: 0, y: y + 19, fill: CC[w], "font-size": 12 }, svg, `варп ${w}`);
+    let x = x0;
+    for (let it = 0; it < KC / (KW * U); it++) {
+      el("rect", { x, y, width: 120, height: 28, rx: 3, fill: "#1e2431", stroke: CC[w] }, svg);
+      const ks = [...Array(U)].map((_, u) => it * KW * U + u * KW + w);
+      el("text", { x: x + 60, y: y + 18, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 11 }, svg, `загрузить kc ${ks.join(", ")}`);
+      x += 124;
+      el("rect", { x, y, width: 170, height: 28, rx: 3, fill: CC[w], opacity: .35 }, svg);
+      el("text", { x: x + 85, y: y + 18, "text-anchor": "middle", fill: "#dfe4ee", "font-size": 11 }, svg, `deq + 8·MT·${U} mma`);
+      x += 180;
+    }
+    el("rect", { x, y, width: 120, height: 28, rx: 3, fill: w ? "#3a4152" : "#c78bff" }, svg);
+    el("text", { x: x + 60, y: y + 18, "text-anchor": "middle", fill: w ? "#dfe4ee" : "#0f1218", "font-size": 11 }, svg, w ? "acc → smem" : "Σ smem + эпилог");
+  }
+  el("text", { x: x0, y: 300, fill: "#8b95a8", "font-size": 12 }, svg, "Пока один варп распаковывает и считает, загрузки других варпов (и следующие UNROLL-плитки) уже в полёте — так прячется латентность DRAM без cp.async.");
+})();
+</script>
+</body>
+</html>

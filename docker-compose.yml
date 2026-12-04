@@ -1,0 +1,59 @@
+# Qwen4-35B-A3B (NVFP4 routed experts) on 4x Tesla T10 or 2x RTX 2080 Ti.
+# Build the images first (see README), copy .env.example to .env and set the model path.
+services:
+  vllm:
+    image: ${VLLM_IMAGE:-vllm-qwen4-sm75:latest}
+    pull_policy: ${PULL_POLICY:-never}
+    container_name: ${INSTANCE:-vllm-qwen4-35b-a3b}
+    runtime: nvidia
+    ipc: host
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /opt/vllm-def
+    volumes:
+      - ${VLLM_MODELS_HOST}:/models:ro
+      - ${VLLM_TRITON_CACHE:-./cache/triton}:/root/.triton
+      - ${VLLM_HF_CACHE:-./cache/hf}:/root/.cache
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLLM_GPUS:-0,1,2,3}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+      HF_HUB_OFFLINE: "1"
+      VLLM_KV_CACHE_LAYOUT: BLNHC
+      # Tensor-core NVFP4 decode GEMV, fused hyper-connections, NVFP4 lm_head (sm75 patches).
+      VLLM_SM75_NVFP4_GEMV: ${VLLM_SM75_NVFP4_GEMV:-1}
+      VLLM_SM75_HC_FUSED: ${VLLM_SM75_HC_FUSED:-1}
+      VLLM_SM75_LM_HEAD_NVFP4: ${VLLM_SM75_LM_HEAD_NVFP4:-1}
+      # >0: one-shot P2P all-reduce over PCIe up to this many bytes (4x T10: 524288; NVLink: 0).
+      VLLM_SM75_PCIE_CUSTOM_AR_MAX_BYTES: ${VLLM_SM75_PCIE_CUSTOM_AR_MAX_BYTES:-0}
+    command:
+      - --model=${VLLM_MODEL_DIR}
+      - --served-model-name=${VLLM_SERVED_NAME:-Qwen4-35B-A3B}
+      - --host=0.0.0.0
+      - --port=${PORT:-8012}
+      - --tensor-parallel-size=${VLLM_TP:-4}
+      - --dtype=half
+      - --quantization=modelopt_mixed
+      - --moe-backend=marlin
+      - --kv-cache-dtype=${VLLM_KV_CACHE_DTYPE:-nvfp4}
+      - --max-model-len=${VLLM_MAX_MODEL_LEN:-65536}
+      - --max-num-seqs=${VLLM_MAX_NUM_SEQS:-16}
+      - --max-num-batched-tokens=${VLLM_MAX_BATCHED_TOKENS:-4096}
+      - --gpu-memory-utilization=${VLLM_GPU_MEMORY_UTILIZATION:-0.92}
+      - --enable-chunked-prefill
+      - --no-enable-prefix-caching
+      - --reasoning-parser=qwen3
+      - --mm-processor-cache-gb=0
+      - '--limit-mm-per-prompt={"image": ${VLLM_MM_IMAGE_LIMIT:-1}, "video": 0}'
+      # The 20B-parameter N-gram table (20 GB in FP8) lives in pinned host RAM.
+      - '--engram-config={"cpu_offload":true,"disk_offload":false}'
+      - '--additional-config={"gdn_prefill_backend":"flashqla_legacy"}'
+      - '--compilation-config={"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":${VLLM_CUDAGRAPH_MAX:-32}}'
+      # MTP k=1; CUDA graphs must cover max-num-seqs x (k+1) tokens.
+      - '--speculative-config={"method":"mtp","num_speculative_tokens":${VLLM_MTP_TOKENS:-1}}'
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${PORT:-8012}/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 1800s
